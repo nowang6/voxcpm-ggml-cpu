@@ -251,9 +251,11 @@ bool VoxCPMRuntime::load_from_gguf(const std::string& gguf_path,
 }
 
 bool VoxCPMRuntime::load_from_store(const std::shared_ptr<VoxCPMWeightStore>& store,
-                                    VoxCPMBackend& backend) {
+                                    VoxCPMBackend& backend,
+                                    VoxCPMBackend* base_backend) {
     clear_cached_graphs();
     backend_ = &backend;
+    base_backend_ = base_backend;
     weight_store_ = store;
     if (!weight_store_) {
         return false;
@@ -263,7 +265,7 @@ bool VoxCPMRuntime::load_from_store(const std::shared_ptr<VoxCPMWeightStore>& st
         return false;
     }
 
-    if (!base_lm_.load_from_store(weight_store_, "", backend)) {
+    if (!base_lm_.load_from_store(weight_store_, "", lm_backend())) {
         return false;
     }
     if (!residual_lm_.load_from_store(weight_store_, "residual_lm", backend)) {
@@ -863,7 +865,7 @@ VoxCPMCachedGraph& VoxCPMRuntime::ensure_state_base_lm_step_graph(VoxCPMDecodeSt
 
     cached.graph = graph_ctx.new_graph();
     graph_ctx.build_forward(cached.graph, cached.output);
-    backend_->reserve_compute_memory(cached.graph, "runtime.base_lm.decode_step.state_cached");
+    lm_backend().reserve_compute_memory(cached.graph, "runtime.base_lm.decode_step.state_cached");
     return cached;
 }
 
@@ -962,7 +964,7 @@ VoxCPMDecodeState VoxCPMRuntime::create_decode_state_internal(bool initialize_ho
                                                                residual_lm_.config().n_kv_heads,
                                                                config_.max_length,
                                                                residual_lm_.config().head_dim());
-    state.base_lm_cache->init(*backend_);
+    state.base_lm_cache->init(lm_backend());
     state.residual_lm_cache->init(*backend_);
     state.persistent_state = std::make_unique<VoxCPMPersistentState>();
     VOXCPM_ASSERT(state.persistent_state->initialize(*backend_,
@@ -1438,6 +1440,7 @@ std::pair<std::vector<float>, std::vector<float>> VoxCPMRuntime::run_prefill_bas
     VOXCPM_ASSERT(static_cast<int>(combined_embed.size()) == base_lm_.config().hidden_size * seq_len);
     VOXCPM_ASSERT(static_cast<int>(text_mask.size()) == seq_len);
     VOXCPM_ASSERT(static_cast<int>(feat_mask.size()) == seq_len);
+    VoxCPMBackend& be = lm_backend();
 
     VoxCPMContext graph_ctx = make_sequence_graph_ctx(seq_len, 65536, 524288);
     ggml_context* raw = graph_ctx.raw_context();
@@ -1464,17 +1467,17 @@ std::pair<std::vector<float>, std::vector<float>> VoxCPMRuntime::run_prefill_bas
 
     ggml_cgraph* graph = graph_ctx.new_graph();
     graph_ctx.build_forward(graph, residual_inputs);
-    backend_->reserve_compute_memory(graph, "runtime.prefill.base_to_residual_inputs");
-    backend_->alloc_graph(graph, "runtime.prefill.base_to_residual_inputs");
-    backend_->tensor_set(embed_tensor, combined_embed.data(), 0, combined_embed.size() * sizeof(float));
-    backend_->tensor_set(text_mask_tensor, text_mask.data(), 0, text_mask.size() * sizeof(float));
-    backend_->tensor_set(feat_mask_tensor, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
-    VOXCPM_ASSERT(backend_->compute(graph) == GGML_STATUS_SUCCESS);
+    be.reserve_compute_memory(graph, "runtime.prefill.base_to_residual_inputs");
+    be.alloc_graph(graph, "runtime.prefill.base_to_residual_inputs");
+    be.tensor_set(embed_tensor, combined_embed.data(), 0, combined_embed.size() * sizeof(float));
+    be.tensor_set(text_mask_tensor, text_mask.data(), 0, text_mask.size() * sizeof(float));
+    be.tensor_set(feat_mask_tensor, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
+    VOXCPM_ASSERT(be.compute(graph) == GGML_STATUS_SUCCESS);
 
     std::vector<float> blended(static_cast<size_t>(base_lm_.config().hidden_size) * seq_len);
     std::vector<float> residual(static_cast<size_t>(base_lm_.config().hidden_size) * seq_len);
-    backend_->tensor_get(blended_output, blended.data(), 0, blended.size() * sizeof(float));
-    backend_->tensor_get(residual_inputs, residual.data(), 0, residual.size() * sizeof(float));
+    be.tensor_get(blended_output, blended.data(), 0, blended.size() * sizeof(float));
+    be.tensor_get(residual_inputs, residual.data(), 0, residual.size() * sizeof(float));
     return {std::move(blended), std::move(residual)};
 }
 
@@ -1493,6 +1496,7 @@ std::vector<float> VoxCPMRuntime::run_prefill_base_to_residual_inputs_from_tenso
     VOXCPM_ASSERT(static_cast<int>(ggml_nelements(combined_embed_src)) == base_lm_.config().hidden_size * seq_len);
     VOXCPM_ASSERT(static_cast<int>(text_mask.size()) == seq_len);
     VOXCPM_ASSERT(static_cast<int>(feat_mask.size()) == seq_len);
+    VoxCPMBackend& be = lm_backend();
 
     VoxCPMContext graph_ctx = make_sequence_graph_ctx(seq_len, 65536, 524288);
     ggml_context* raw = graph_ctx.raw_context();
@@ -1526,18 +1530,39 @@ std::vector<float> VoxCPMRuntime::run_prefill_base_to_residual_inputs_from_tenso
     ggml_cgraph* graph = graph_ctx.new_graph();
     graph_ctx.build_forward(graph, residual_inputs);
     graph_ctx.build_forward(graph, blended_last_copy);
-    backend_->reserve_compute_memory(graph, "runtime.prefill.base_to_residual_inputs.tensor.last_hidden");
-    backend_->alloc_graph(graph, "runtime.prefill.base_to_residual_inputs.tensor.last_hidden");
-    backend_->tensor_copy(combined_embed_src, embed_tensor);
-    backend_->tensor_set(text_mask_tensor, text_mask.data(), 0, text_mask.size() * sizeof(float));
-    backend_->tensor_set(feat_mask_tensor, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
-    VOXCPM_ASSERT(backend_->compute(graph) == GGML_STATUS_SUCCESS);
+    be.reserve_compute_memory(graph, "runtime.prefill.base_to_residual_inputs.tensor.last_hidden");
+    be.alloc_graph(graph, "runtime.prefill.base_to_residual_inputs.tensor.last_hidden");
+    be.tensor_copy(combined_embed_src, embed_tensor);
+    be.tensor_set(text_mask_tensor, text_mask.data(), 0, text_mask.size() * sizeof(float));
+    be.tensor_set(feat_mask_tensor, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
+    VOXCPM_ASSERT(be.compute(graph) == GGML_STATUS_SUCCESS);
 
-    backend_->tensor_copy(blended_last_copy, lm_hidden_dst);
+    be.tensor_copy(blended_last_copy, lm_hidden_dst);
 
     std::vector<float> residual(static_cast<size_t>(base_lm_.config().hidden_size) * seq_len);
-    backend_->tensor_get(residual_inputs, residual.data(), 0, residual.size() * sizeof(float));
+    be.tensor_get(residual_inputs, residual.data(), 0, residual.size() * sizeof(float));
     return residual;
+}
+
+// Temp debug aid (VOXCPM_DUMP_PREFILL=1): dump stats of intermediate tensors
+// of the prefill graph so CPU vs Hexagon runs can be diffed stage by stage.
+static void dump_prefill_tensor(const char* tag, ggml_tensor* t, VoxCPMBackend& be) {
+    if (!t) { std::fprintf(stderr, "[prefill_dump] %-16s (null)\n", tag); return; }
+    const size_t n = (size_t) ggml_nelements(t);
+    if (t->type != GGML_TYPE_F32 || n == 0) {
+        std::fprintf(stderr, "[prefill_dump] %-16s type=%s n=%zu (skipped)\n",
+                     tag, ggml_type_name(t->type), n);
+        return;
+    }
+    std::vector<float> v(n);
+    be.tensor_get(t, v.data(), 0, n * sizeof(float));
+    double mn = v[0], mx = v[0], sum = 0;
+    for (float x : v) { if (x < mn) mn = x; if (x > mx) mx = x; sum += x; }
+    std::fprintf(stderr, "[prefill_dump] %-16s n=%zu min=%.6f max=%.6f mean=%.6f data=%p buf=%s head:",
+                 tag, n, mn, mx, sum / (double) n, (void *) t->data,
+                 t->buffer ? ggml_backend_buffer_name(t->buffer) : "(null)");
+    for (size_t i = 0; i < 8 && i < n; ++i) std::fprintf(stderr, " %.5f", v[i]);
+    std::fprintf(stderr, "\n");
 }
 
 void VoxCPMRuntime::run_prefill_hidden_states_from_tensor_into(ggml_tensor* combined_embed_src,
@@ -1556,6 +1581,7 @@ void VoxCPMRuntime::run_prefill_hidden_states_from_tensor_into(ggml_tensor* comb
     VOXCPM_ASSERT(residual_hidden_dst != nullptr);
     VOXCPM_ASSERT(seq_len > 0);
     VOXCPM_ASSERT(static_cast<int>(ggml_nelements(combined_embed_src)) == base_lm_.config().hidden_size * seq_len);
+    VoxCPMBackend& be = lm_backend();
 
     VoxCPMContext base_ctx = make_sequence_graph_ctx(seq_len, 65536, 524288);
     ggml_context* base_raw = base_ctx.raw_context();
@@ -1586,16 +1612,51 @@ void VoxCPMRuntime::run_prefill_hidden_states_from_tensor_into(ggml_tensor* comb
     ggml_set_output(residual_inputs);
     ggml_set_output(blended_last_copy);
 
+    // Debug bisection (VOXCPM_PREFILL_CUT=1|2|3): build a probe graph that
+    // stops after base_output (1), fsq_out (2) or the blend (3) and dump the
+    // result, so a divergence can be bracketed stage by stage.
+    if (const char* cut_s = std::getenv("VOXCPM_PREFILL_CUT")) {
+        const int cut = std::atoi(cut_s);
+        ggml_tensor* probe = cut == 1 ? base_output : cut == 2 ? fsq_out : blended_output;
+        ggml_set_output(probe);
+        ggml_cgraph* cg = base_ctx.new_graph();
+        base_ctx.build_forward(cg, probe);
+        be.reserve_compute_memory(cg, "runtime.prefill.cut");
+        be.alloc_graph(cg, "runtime.prefill.cut");
+        be.tensor_copy(combined_embed_src, embed_tensor);
+        if (cut >= 3) {
+            be.tensor_set(text_mask_tensor, text_mask.data(), 0, text_mask.size() * sizeof(float));
+            be.tensor_set(feat_mask_tensor, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
+        }
+        if (std::getenv("VOXCPM_DUMP_PREFILL")) {
+            dump_prefill_tensor("cut_embed_after_copy", embed_tensor, be);
+        }
+        VOXCPM_ASSERT(be.compute(cg) == GGML_STATUS_SUCCESS);
+        if (std::getenv("VOXCPM_DUMP_PREFILL")) {
+            dump_prefill_tensor("cut_embed_after_compute", embed_tensor, be);
+            dump_prefill_tensor(cut == 1 ? "cut_base_output" :
+                                cut == 2 ? "cut_fsq_out" : "cut_blended", probe, be);
+        }
+        return;
+    }
+
     ggml_cgraph* base_graph = base_ctx.new_graph();
     base_ctx.build_forward(base_graph, residual_inputs);
     base_ctx.build_forward(base_graph, blended_last_copy);
-    backend_->reserve_compute_memory(base_graph, "runtime.prefill.hidden_states.base");
-    backend_->alloc_graph(base_graph, "runtime.prefill.hidden_states.base");
-    backend_->tensor_copy(combined_embed_src, embed_tensor);
-    backend_->tensor_set(text_mask_tensor, text_mask.data(), 0, text_mask.size() * sizeof(float));
-    backend_->tensor_set(feat_mask_tensor, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
-    VOXCPM_ASSERT(backend_->compute(base_graph) == GGML_STATUS_SUCCESS);
-    backend_->tensor_copy(blended_last_copy, lm_hidden_dst);
+    be.reserve_compute_memory(base_graph, "runtime.prefill.hidden_states.base");
+    be.alloc_graph(base_graph, "runtime.prefill.hidden_states.base");
+    be.tensor_copy(combined_embed_src, embed_tensor);
+    be.tensor_set(text_mask_tensor, text_mask.data(), 0, text_mask.size() * sizeof(float));
+    be.tensor_set(feat_mask_tensor, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
+    if (std::getenv("VOXCPM_DUMP_PREFILL")) {
+        dump_prefill_tensor("embed_after_copy", embed_tensor, be);
+    }
+    VOXCPM_ASSERT(be.compute(base_graph) == GGML_STATUS_SUCCESS);
+    if (std::getenv("VOXCPM_DUMP_PREFILL")) {
+        dump_prefill_tensor("embed_after_compute", embed_tensor, be);
+        dump_prefill_tensor("blended_last", blended_last_copy, be);
+    }
+    be.tensor_copy(blended_last_copy, lm_hidden_dst);
 
     VoxCPMContext residual_ctx = make_sequence_graph_ctx(seq_len, 32768, 262144);
     ggml_context* residual_raw = residual_ctx.raw_context();
@@ -1646,6 +1707,7 @@ void VoxCPMRuntime::run_prefill_hidden_states_from_input_tensors_into(ggml_tenso
     VOXCPM_ASSERT(static_cast<int>(ggml_nelements(combined_embed_src)) == base_lm_.config().hidden_size * seq_len);
     VOXCPM_ASSERT(static_cast<int>(ggml_nelements(text_mask_src)) == seq_len);
     VOXCPM_ASSERT(static_cast<int>(ggml_nelements(feat_mask_src)) == seq_len);
+    VoxCPMBackend& be = lm_backend();
 
     VoxCPMContext base_ctx = make_sequence_graph_ctx(seq_len, 65536, 524288);
     ggml_context* base_raw = base_ctx.raw_context();
@@ -1679,13 +1741,20 @@ void VoxCPMRuntime::run_prefill_hidden_states_from_input_tensors_into(ggml_tenso
     ggml_cgraph* base_graph = base_ctx.new_graph();
     base_ctx.build_forward(base_graph, residual_inputs);
     base_ctx.build_forward(base_graph, blended_last_copy);
-    backend_->reserve_compute_memory(base_graph, "runtime.prefill.hidden_states.base.tensor_masks");
-    backend_->alloc_graph(base_graph, "runtime.prefill.hidden_states.base.tensor_masks");
-    backend_->tensor_copy(combined_embed_src, embed_tensor);
-    backend_->tensor_copy(text_mask_src, text_mask_tensor);
-    backend_->tensor_copy(feat_mask_src, feat_mask_tensor);
-    VOXCPM_ASSERT(backend_->compute(base_graph) == GGML_STATUS_SUCCESS);
-    backend_->tensor_copy(blended_last_copy, lm_hidden_dst);
+    be.reserve_compute_memory(base_graph, "runtime.prefill.hidden_states.base.tensor_masks");
+    be.alloc_graph(base_graph, "runtime.prefill.hidden_states.base.tensor_masks");
+    be.tensor_copy(combined_embed_src, embed_tensor);
+    be.tensor_copy(text_mask_src, text_mask_tensor);
+    be.tensor_copy(feat_mask_src, feat_mask_tensor);
+    VOXCPM_ASSERT(be.compute(base_graph) == GGML_STATUS_SUCCESS);
+    if (std::getenv("VOXCPM_DUMP_PREFILL")) {
+        dump_prefill_tensor("embed_in", embed_tensor, be);
+        dump_prefill_tensor("base_output", base_output, be);
+        dump_prefill_tensor("fsq_out", fsq_out, be);
+        dump_prefill_tensor("blended_last", blended_last_copy, be);
+        dump_prefill_tensor("residual_inputs", residual_inputs, be);
+    }
+    be.tensor_copy(blended_last_copy, lm_hidden_dst);
 
     VoxCPMContext residual_ctx = make_sequence_graph_ctx(seq_len, 32768, 262144);
     ggml_context* residual_raw = residual_ctx.raw_context();
@@ -1728,6 +1797,7 @@ std::vector<float> VoxCPMRuntime::run_prefill_base_to_residual_inputs_with_last_
     VOXCPM_ASSERT(static_cast<int>(combined_embed.size()) == base_lm_.config().hidden_size * seq_len);
     VOXCPM_ASSERT(static_cast<int>(text_mask.size()) == seq_len);
     VOXCPM_ASSERT(static_cast<int>(feat_mask.size()) == seq_len);
+    VoxCPMBackend& be = lm_backend();
 
     VoxCPMContext graph_ctx = make_sequence_graph_ctx(seq_len, 65536, 524288);
     ggml_context* raw = graph_ctx.raw_context();
@@ -1761,17 +1831,17 @@ std::vector<float> VoxCPMRuntime::run_prefill_base_to_residual_inputs_with_last_
     ggml_cgraph* graph = graph_ctx.new_graph();
     graph_ctx.build_forward(graph, residual_inputs);
     graph_ctx.build_forward(graph, blended_last_copy);
-    backend_->reserve_compute_memory(graph, "runtime.prefill.base_to_residual_inputs.last_hidden");
-    backend_->alloc_graph(graph, "runtime.prefill.base_to_residual_inputs.last_hidden");
-    backend_->tensor_set(embed_tensor, combined_embed.data(), 0, combined_embed.size() * sizeof(float));
-    backend_->tensor_set(text_mask_tensor, text_mask.data(), 0, text_mask.size() * sizeof(float));
-    backend_->tensor_set(feat_mask_tensor, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
-    VOXCPM_ASSERT(backend_->compute(graph) == GGML_STATUS_SUCCESS);
+    be.reserve_compute_memory(graph, "runtime.prefill.base_to_residual_inputs.last_hidden");
+    be.alloc_graph(graph, "runtime.prefill.base_to_residual_inputs.last_hidden");
+    be.tensor_set(embed_tensor, combined_embed.data(), 0, combined_embed.size() * sizeof(float));
+    be.tensor_set(text_mask_tensor, text_mask.data(), 0, text_mask.size() * sizeof(float));
+    be.tensor_set(feat_mask_tensor, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
+    VOXCPM_ASSERT(be.compute(graph) == GGML_STATUS_SUCCESS);
 
-    backend_->tensor_copy(blended_last_copy, lm_hidden_dst);
+    be.tensor_copy(blended_last_copy, lm_hidden_dst);
 
     std::vector<float> residual(static_cast<size_t>(base_lm_.config().hidden_size) * seq_len);
-    backend_->tensor_get(residual_inputs, residual.data(), 0, residual.size() * sizeof(float));
+    be.tensor_get(residual_inputs, residual.data(), 0, residual.size() * sizeof(float));
     return residual;
 }
 
@@ -1782,6 +1852,7 @@ std::vector<float> VoxCPMRuntime::run_minicpm_forward(MiniCPMModel& model,
                                                       bool is_causal) {
     VOXCPM_ASSERT(backend_ != nullptr);
     VOXCPM_ASSERT(static_cast<int>(input.size()) == model.config().hidden_size * seq_len);
+    VoxCPMBackend& be = backend_for(model);
 
     VoxCPMContext graph_ctx = make_sequence_graph_ctx(seq_len, 32768, 262144);
     ggml_tensor* input_tensor = graph_ctx.new_tensor_2d(GGML_TYPE_F32, model.config().hidden_size, seq_len);
@@ -1792,13 +1863,13 @@ std::vector<float> VoxCPMRuntime::run_minicpm_forward(MiniCPMModel& model,
 
     ggml_cgraph* graph = graph_ctx.new_graph();
     graph_ctx.build_forward(graph, output);
-    backend_->reserve_compute_memory(graph, "runtime.minicpm.forward");
-    backend_->alloc_graph(graph, "runtime.minicpm.forward");
-    backend_->tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
-    VOXCPM_ASSERT(backend_->compute(graph) == GGML_STATUS_SUCCESS);
+    be.reserve_compute_memory(graph, "runtime.minicpm.forward");
+    be.alloc_graph(graph, "runtime.minicpm.forward");
+    be.tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    VOXCPM_ASSERT(be.compute(graph) == GGML_STATUS_SUCCESS);
 
     std::vector<float> out(static_cast<size_t>(model.config().hidden_size) * seq_len);
-    backend_->tensor_get(output, out.data(), 0, out.size() * sizeof(float));
+    be.tensor_get(output, out.data(), 0, out.size() * sizeof(float));
     return out;
 }
 
@@ -1812,6 +1883,7 @@ void VoxCPMRuntime::run_minicpm_forward_last_hidden_into(MiniCPMModel& model,
     VOXCPM_ASSERT(output_dst != nullptr);
     VOXCPM_ASSERT(seq_len > 0);
     VOXCPM_ASSERT(static_cast<int>(input.size()) == model.config().hidden_size * seq_len);
+    VoxCPMBackend& be = backend_for(model);
 
     VoxCPMContext graph_ctx = make_sequence_graph_ctx(seq_len, 32768, 262144);
     ggml_tensor* input_tensor = graph_ctx.new_tensor_2d(GGML_TYPE_F32, model.config().hidden_size, seq_len);
@@ -1827,12 +1899,12 @@ void VoxCPMRuntime::run_minicpm_forward_last_hidden_into(MiniCPMModel& model,
 
     ggml_cgraph* graph = graph_ctx.new_graph();
     graph_ctx.build_forward(graph, output_last);
-    backend_->reserve_compute_memory(graph, "runtime.minicpm.forward_last_hidden");
-    backend_->alloc_graph(graph, "runtime.minicpm.forward_last_hidden");
-    backend_->tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
-    VOXCPM_ASSERT(backend_->compute(graph) == GGML_STATUS_SUCCESS);
+    be.reserve_compute_memory(graph, "runtime.minicpm.forward_last_hidden");
+    be.alloc_graph(graph, "runtime.minicpm.forward_last_hidden");
+    be.tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    VOXCPM_ASSERT(be.compute(graph) == GGML_STATUS_SUCCESS);
 
-    backend_->tensor_copy(output_last, output_dst);
+    be.tensor_copy(output_last, output_dst);
 }
 
 std::vector<float> VoxCPMRuntime::run_minicpm_forward_last_hidden(MiniCPMModel& model,
@@ -1843,6 +1915,7 @@ std::vector<float> VoxCPMRuntime::run_minicpm_forward_last_hidden(MiniCPMModel& 
     VOXCPM_ASSERT(backend_ != nullptr);
     VOXCPM_ASSERT(seq_len > 0);
     VOXCPM_ASSERT(static_cast<int>(input.size()) == model.config().hidden_size * seq_len);
+    VoxCPMBackend& be = backend_for(model);
 
     VoxCPMContext graph_ctx = make_sequence_graph_ctx(seq_len, 32768, 262144);
     ggml_tensor* input_tensor = graph_ctx.new_tensor_2d(GGML_TYPE_F32, model.config().hidden_size, seq_len);
@@ -1858,13 +1931,13 @@ std::vector<float> VoxCPMRuntime::run_minicpm_forward_last_hidden(MiniCPMModel& 
 
     ggml_cgraph* graph = graph_ctx.new_graph();
     graph_ctx.build_forward(graph, output_last);
-    backend_->reserve_compute_memory(graph, "runtime.minicpm.forward_last_hidden");
-    backend_->alloc_graph(graph, "runtime.minicpm.forward_last_hidden");
-    backend_->tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
-    VOXCPM_ASSERT(backend_->compute(graph) == GGML_STATUS_SUCCESS);
+    be.reserve_compute_memory(graph, "runtime.minicpm.forward_last_hidden");
+    be.alloc_graph(graph, "runtime.minicpm.forward_last_hidden");
+    be.tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    VOXCPM_ASSERT(be.compute(graph) == GGML_STATUS_SUCCESS);
 
     std::vector<float> out(static_cast<size_t>(model.config().hidden_size));
-    backend_->tensor_get(output_last, out.data(), 0, out.size() * sizeof(float));
+    be.tensor_get(output_last, out.data(), 0, out.size() * sizeof(float));
     return out;
 }
 
@@ -1875,6 +1948,7 @@ std::vector<float> VoxCPMRuntime::run_minicpm_forward_step(MiniCPMModel& model,
                                                            bool is_causal) {
     VOXCPM_ASSERT(backend_ != nullptr);
     VOXCPM_ASSERT(static_cast<int>(input.size()) == model.config().hidden_size);
+    VoxCPMBackend& be = backend_for(model);
 
     VoxCPMContext graph_ctx = make_graph_ctx(8192, 65536);
     ggml_tensor* input_tensor = graph_ctx.new_tensor_1d(GGML_TYPE_F32, model.config().hidden_size);
@@ -1887,15 +1961,15 @@ std::vector<float> VoxCPMRuntime::run_minicpm_forward_step(MiniCPMModel& model,
 
     ggml_cgraph* graph = graph_ctx.new_graph();
     graph_ctx.build_forward(graph, output);
-    backend_->reserve_compute_memory(graph, "runtime.minicpm.forward_step");
-    backend_->alloc_graph(graph, "runtime.minicpm.forward_step");
-    backend_->tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    be.reserve_compute_memory(graph, "runtime.minicpm.forward_step");
+    be.alloc_graph(graph, "runtime.minicpm.forward_step");
+    be.tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
     const int32_t position_value = position;
-    backend_->tensor_set(positions_tensor, &position_value, 0, sizeof(position_value));
-    VOXCPM_ASSERT(backend_->compute(graph) == GGML_STATUS_SUCCESS);
+    be.tensor_set(positions_tensor, &position_value, 0, sizeof(position_value));
+    VOXCPM_ASSERT(be.compute(graph) == GGML_STATUS_SUCCESS);
 
     std::vector<float> out(static_cast<size_t>(model.config().hidden_size));
-    backend_->tensor_get(output, out.data(), 0, out.size() * sizeof(float));
+    be.tensor_get(output, out.data(), 0, out.size() * sizeof(float));
     return out;
 }
 
@@ -2038,6 +2112,7 @@ std::vector<float> VoxCPMRuntime::run_base_lm_decode_step(const std::vector<floa
                                                           MiniCPMKVCache& kv_cache) {
     VOXCPM_ASSERT(backend_ != nullptr);
     VOXCPM_ASSERT(static_cast<int>(curr_embed.size()) == base_lm_.config().hidden_size);
+    VoxCPMBackend& be = lm_backend();
 
     VoxCPMContext graph_ctx = make_graph_ctx(16384, 131072);
     ggml_tensor* input_tensor = graph_ctx.new_tensor_1d(GGML_TYPE_F32, base_lm_.config().hidden_size);
@@ -2053,15 +2128,15 @@ std::vector<float> VoxCPMRuntime::run_base_lm_decode_step(const std::vector<floa
 
     ggml_cgraph* graph = graph_ctx.new_graph();
     graph_ctx.build_forward(graph, output);
-    backend_->reserve_compute_memory(graph, "runtime.base_lm.decode_step");
-    backend_->alloc_graph(graph, "runtime.base_lm.decode_step");
-    backend_->tensor_set(input_tensor, curr_embed.data(), 0, curr_embed.size() * sizeof(float));
+    be.reserve_compute_memory(graph, "runtime.base_lm.decode_step");
+    be.alloc_graph(graph, "runtime.base_lm.decode_step");
+    be.tensor_set(input_tensor, curr_embed.data(), 0, curr_embed.size() * sizeof(float));
     const int32_t position_value = position;
-    backend_->tensor_set(positions_tensor, &position_value, 0, sizeof(position_value));
-    VOXCPM_ASSERT(backend_->compute(graph) == GGML_STATUS_SUCCESS);
+    be.tensor_set(positions_tensor, &position_value, 0, sizeof(position_value));
+    VOXCPM_ASSERT(be.compute(graph) == GGML_STATUS_SUCCESS);
 
     std::vector<float> out(static_cast<size_t>(base_lm_.config().hidden_size));
-    backend_->tensor_get(output, out.data(), 0, out.size() * sizeof(float));
+    be.tensor_get(output, out.data(), 0, out.size() * sizeof(float));
     return out;
 }
 
@@ -2805,23 +2880,24 @@ VoxCPMDecodeResult VoxCPMRuntime::decode(VoxCPMDecodeState state,
     const BackendTransferStats transfers_after_patch = backend_->transfer_stats();
 
     VoxCPMCachedGraph& base_step = ensure_state_base_lm_step_graph(state, decode_position);
-    backend_->alloc_graph(base_step.graph, "runtime.base_lm.decode_step.state_cached");
+    VoxCPMBackend& base_be = lm_backend();
+    base_be.alloc_graph(base_step.graph, "runtime.base_lm.decode_step.state_cached");
     if (use_persistent_state) {
-        backend_->tensor_copy(state.persistent_state->residual_hidden(), base_step.input0);
+        base_be.tensor_copy(state.persistent_state->residual_hidden(), base_step.input0);
     } else {
-        backend_->tensor_set(base_step.input0, curr_embed_host.data(), 0, curr_embed_host.size() * sizeof(float));
+        base_be.tensor_set(base_step.input0, curr_embed_host.data(), 0, curr_embed_host.size() * sizeof(float));
     }
     const int32_t decode_position_value = decode_position;
     if (base_step.input1 != nullptr) {
-        backend_->tensor_set(base_step.input1, &decode_position_value, 0, sizeof(decode_position_value));
+        base_be.tensor_set(base_step.input1, &decode_position_value, 0, sizeof(decode_position_value));
     }
-    VOXCPM_ASSERT(backend_->compute(base_step.graph) == GGML_STATUS_SUCCESS);
+    VOXCPM_ASSERT(base_be.compute(base_step.graph) == GGML_STATUS_SUCCESS);
     std::vector<float> lm_hidden;
     if (use_persistent_state) {
-        backend_->tensor_copy(base_step.output, state.persistent_state->lm_hidden());
+        base_be.tensor_copy(base_step.output, state.persistent_state->lm_hidden());
     } else {
         lm_hidden.resize(static_cast<size_t>(base_lm_.config().hidden_size));
-        backend_->tensor_get(base_step.output, lm_hidden.data(), 0, lm_hidden.size() * sizeof(float));
+        base_be.tensor_get(base_step.output, lm_hidden.data(), 0, lm_hidden.size() * sizeof(float));
     }
     if (log_stop_logits) {
         std::array<float, 2> post_base_stop = {0.0f, 0.0f};

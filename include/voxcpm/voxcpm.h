@@ -111,7 +111,8 @@ public:
                         VoxCPMContext& graph_ctx,
                         VoxCPMBackend& backend);
     bool load_from_store(const std::shared_ptr<VoxCPMWeightStore>& store,
-                         VoxCPMBackend& backend);
+                         VoxCPMBackend& backend,
+                         VoxCPMBackend* base_backend = nullptr);
 
     VoxCPMDecodeState create_decode_state() const;
     void reset_request_state();
@@ -496,6 +497,16 @@ private:
     std::unique_ptr<VoxCPMComponents> components_;
     std::unique_ptr<UnifiedCFM> feat_decoder_;
     VoxCPMBackend* backend_ = nullptr;
+    // Optional dedicated backend for BaseLM (weights already offloaded into its
+    // extra buffer type by the weight store). Null keeps the single-backend path.
+    VoxCPMBackend* base_backend_ = nullptr;
+
+    // Backend that executes BaseLM graphs (base_backend_ when set, else backend_).
+    VoxCPMBackend& lm_backend() const { return base_backend_ ? *base_backend_ : *backend_; }
+    // Backend for a MiniCPMModel graph: BaseLM routes to lm_backend(), everything else to backend_.
+    VoxCPMBackend& backend_for(const MiniCPMModel& model) const {
+        return (&model == &base_lm_ && base_backend_) ? *base_backend_ : *backend_;
+    }
     std::shared_ptr<VoxCPMWeightStore> weight_store_;
     VoxCPMCachedGraph locenc_patch_graph_;
     std::unordered_map<int, VoxCPMCachedGraph> locenc_sequence_graphs_;
