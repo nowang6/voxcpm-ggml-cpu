@@ -848,10 +848,12 @@ int main(int argc, char **argv) {
 
   const Options options = parse_args(argc, argv);
   // 三个关键推理超参：
-  //   kStreamingPrefixLen  流式上下文长度（prefill/decode 共用；也决定解码垫片帧数）
+  //   kStreamingPrefixLen  流式上下文长度；本离线 demo 中决定克隆模式的解码垫片
+  //                        帧数（垫 streaming_prefix_len - 1 帧，波形写出前裁掉）。
+  //                        与一代上游 voxcpm.py 的默认值 3 对齐（垫 2 帧）。
   //   kCfgValue            CFG（无分类器引导）强度，越大越贴合文本但会损失自然度
   //   kInferenceTimesteps  flow matching 每个自回归步的去噪迭代次数
-  constexpr int kStreamingPrefixLen = 4;
+  constexpr int kStreamingPrefixLen = 3;
   constexpr float kCfgValue = 2.0f;
   constexpr int kInferenceTimesteps = 10;
 

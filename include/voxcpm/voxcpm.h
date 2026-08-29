@@ -60,7 +60,7 @@ struct VoxCPMDecodeState {
     int current_position = 0;
     int audio_frame_count = 0;
     std::vector<float> prefix_feat_cond;  // [patch_size, feat_dim] in patch-major order
-    int streaming_prefix_len = 4;
+    int streaming_prefix_len = 3;
     VoxCPMCachedGraph base_lm_step_graph;
     VoxCPMCachedGraph residual_lm_step_graph;
     int base_lm_step_graph_position = -1;
@@ -95,7 +95,7 @@ struct VoxCPMPrefillTensorInputs {
     ggml_tensor* feat_mask_src = nullptr;
     std::vector<int32_t> prompt_positions;
     int seq_len = 0;
-    int streaming_prefix_len = 4;
+    int streaming_prefix_len = 3;
 };
 
 class VoxCPMRuntime {
@@ -121,19 +121,19 @@ public:
                               const std::vector<float>& feat,
                               const std::vector<int32_t>& feat_mask,
                               int seq_len,
-                              int streaming_prefix_len = 4);
+                              int streaming_prefix_len = 3);
     VoxCPMDecodeState prefill_with_feature_tensor(const std::vector<int32_t>& text,
                                                   const std::vector<int32_t>& text_mask,
                                                   ggml_tensor* feat_src,
                                                   const std::vector<int32_t>& feat_mask,
                                                   int seq_len,
-                                                  int streaming_prefix_len = 4);
+                                                  int streaming_prefix_len = 3);
     VoxCPMDecodeState prefill_with_input_tensors(ggml_tensor* text_src,
                                                  ggml_tensor* text_mask_src,
                                                  ggml_tensor* feat_src,
                                                  ggml_tensor* feat_mask_src,
                                                  int seq_len,
-                                                 int streaming_prefix_len = 4);
+                                                 int streaming_prefix_len = 3);
     // Preferred backend-resident prefill module entry. Callers can pass
     // backend-owned inputs plus explicit prompt span metadata so prompt
     // timeline control no longer depends on mirroring feat_mask to host.
@@ -146,14 +146,14 @@ public:
                                                                       ggml_tensor* feat_mask_src,
                                                                       const std::vector<int32_t>& prompt_positions,
                                                                       int seq_len,
-                                                                      int streaming_prefix_len = 4);
+                                                                      int streaming_prefix_len = 3);
     VoxCPMDecodeState prefill_with_prompt_patch_tensor(const std::vector<int32_t>& text,
                                                        const std::vector<int32_t>& text_mask,
                                                        const std::vector<float>& feat,
                                                        ggml_tensor* prompt_patch_src,
                                                        const std::vector<int32_t>& feat_mask,
                                                        int seq_len,
-                                                       int streaming_prefix_len = 4);
+                                                       int streaming_prefix_len = 3);
 
     VoxCPMDecodeResult decode(VoxCPMDecodeState state,
                               const std::vector<float>& z,
