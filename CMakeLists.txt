@@ -48,7 +48,8 @@ set(GGML_VULKAN OFF CACHE BOOL "ggml: use Vulkan" FORCE)
 
 # Hexagon HTP（NPU）后端：--backend hexagon 时仅 Base_LM 走 HTP，其余模块 CPU。
 # 需要 Qualcomm Hexagon SDK 编译 DSP 侧 skel（libggml-htp-v73.so），
-# HEXAGON_SDK_ROOT 缺省时从环境变量取（本机为 /home/niwang/qairt2.45）。
+# HEXAGON_SDK_ROOT 缺省时从环境变量取（本机为 /home/niwang/opt/hexagon-sdk；
+# 注意不是 QAIRT /home/niwang/qairt2.45，后者缺 hexagon_sdk.json/rtos，编不了 skel）。
 option(VOXCPM_HEXAGON "Enable Hexagon HTP (NPU) backend support through ggml" OFF)
 if(VOXCPM_HEXAGON)
     if(NOT DEFINED HEXAGON_SDK_ROOT AND DEFINED ENV{HEXAGON_SDK_ROOT})
