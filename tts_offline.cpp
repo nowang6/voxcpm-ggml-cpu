@@ -873,7 +873,7 @@ int main(int argc, char **argv) {
   //   kStreamingPrefixLen  流式上下文长度（prefill/decode 共用；也决定解码垫片帧数）
   //   kCfgValue            CFG（无分类器引导）强度，越大越贴合文本但会损失自然度
   //   kInferenceTimesteps  flow matching 每个自回归步的去噪迭代次数
-  constexpr int kStreamingPrefixLen = 4;
+  constexpr int kStreamingPrefixLen = 3;
   constexpr float kCfgValue = 2.0f;
   constexpr int kInferenceTimesteps = 10;
 

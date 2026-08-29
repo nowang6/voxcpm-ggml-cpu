@@ -60,7 +60,7 @@ struct VoxCPMDecodeState {
     int current_position = 0;
     int audio_frame_count = 0;
     std::vector<float> prefix_feat_cond;  // [patch_size, feat_dim] in patch-major order
-    int streaming_prefix_len = 4;
+    int streaming_prefix_len = 3;
     VoxCPMCachedGraph base_lm_step_graph;
     VoxCPMCachedGraph residual_lm_step_graph;
     int base_lm_step_graph_position = -1;
