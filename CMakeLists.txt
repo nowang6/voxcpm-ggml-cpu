@@ -1,5 +1,23 @@
 cmake_minimum_required(VERSION 3.14)
 
+# =============================================================================
+# Compiler selection: prefer clang (validated ~3% faster than gcc on QCS8550).
+# Override with -DCMAKE_C_COMPILER/-DCMAKE_CXX_COMPILER or CC/CXX env vars.
+# Must be set before project().
+# =============================================================================
+if(NOT DEFINED CMAKE_C_COMPILER AND "$ENV{CC}" STREQUAL "")
+    find_program(VOXCPM_CLANG_C clang)
+    if(VOXCPM_CLANG_C)
+        set(CMAKE_C_COMPILER clang)
+    endif()
+endif()
+if(NOT DEFINED CMAKE_CXX_COMPILER AND "$ENV{CXX}" STREQUAL "")
+    find_program(VOXCPM_CLANG_CXX clang++)
+    if(VOXCPM_CLANG_CXX)
+        set(CMAKE_CXX_COMPILER clang++)
+    endif()
+endif()
+
 project(voxcpm-ggml-cpu
     VERSION 0.1.0
     DESCRIPTION "VoxCPM TTS Inference Engine with GGML (CPU only)"
@@ -27,7 +45,16 @@ find_package(Threads REQUIRED)
 set(GGML_DIR ${CMAKE_SOURCE_DIR}/third_party/ggml)
 set(GGML_CUDA OFF CACHE BOOL "ggml: use CUDA" FORCE)
 set(GGML_VULKAN OFF CACHE BOOL "ggml: use Vulkan" FORCE)
-set(GGML_NATIVE ON CACHE BOOL "ggml: optimize the build for the current system" FORCE)
+# gcc's -mcpu=native resolves to "generic" on Kryo cores (QCS8550), silently
+# disabling dotprod/fp16 (~50% slower decode). Pin the arch explicitly by
+# default; override with -DGGML_NATIVE=ON or -DGGML_CPU_ARM_ARCH=...
+if(NOT DEFINED GGML_CPU_ARM_ARCH)
+    set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING
+        "ggml: ARM arch flags" FORCE)
+    if(NOT DEFINED GGML_NATIVE)
+        set(GGML_NATIVE OFF CACHE BOOL "ggml: optimize the build for the current system" FORCE)
+    endif()
+endif()
 
 add_subdirectory(${GGML_DIR} ggml)
 

@@ -9,6 +9,17 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
+默认使用 **clang** 编译（本板 QCS8550 上比 gcc 快约 3%），并固定
+`-march=armv8.2-a+dotprod+fp16`（Kryo 内核上 gcc 的 `-mcpu=native` 会退化为
+generic，丢失 dotprod/fp16 导致解码慢约 50%）。覆盖方式：
+
+```bash
+# 强制 gcc
+cmake -B build -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+# 改用其他 ARM 特性组合
+cmake -B build -DGGML_CPU_ARM_ARCH=armv8.6-a+dotprod+fp16+i8mm
+```
+
 构建产物：`./build/examples/voxcpm_tts`
 
 模型文件：`./models/voxcpm-0.5b-q8_0.gguf`
