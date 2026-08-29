@@ -268,6 +268,14 @@ bool VoxCPMRuntime::load_from_store(const std::shared_ptr<VoxCPMWeightStore>& st
     if (!base_lm_.load_from_store(weight_store_, "", lm_backend())) {
         return false;
     }
+    // Hexagon mode (base_backend_ set): the BaseLM runs on the HTP backend,
+    // where MUL_MAT executes but FLASH_ATTN_EXT would ping-pong back to the
+    // CPU every layer.  Switch the attention read path to the F16-cast-of-
+    // cache form the HTP flash kernel accepts.  Pure CPU mode keeps the
+    // original graph bit-for-bit.  Set once before any graph is built.
+    if (base_backend_) {
+        base_lm_.set_flash_attn_read_cache_f16(true);
+    }
     if (!residual_lm_.load_from_store(weight_store_, "residual_lm", backend)) {
         return false;
     }
@@ -2798,6 +2806,9 @@ VoxCPMDecodeResult VoxCPMRuntime::decode(VoxCPMDecodeState state,
     const bool log_decode_timing = env_flag_enabled("VOXCPM_LOG_DECODE_TIMING");
     const bool log_decode_transfers = env_flag_enabled("VOXCPM_LOG_DECODE_TRANSFERS");
     const bool log_stop_logits = env_flag_enabled("VOXCPM_LOG_STOP_LOGITS");
+    // Phase 0 需求四：Base_LM 单步内分相计时（graph build/reserve、sched alloc、
+    // 输入搬运、graph compute、输出取回），纯调试打点，不改任何计算路径。
+    const bool log_base_lm_phases = env_flag_enabled("VOXCPM_DECODE_PHASE_TIMING");
     const bool lazy_host_state = env_flag_enabled("VOXCPM_LAZY_HOST_STATE");
     using clock = std::chrono::steady_clock;
     const auto decode_start = clock::now();
@@ -2879,9 +2890,12 @@ VoxCPMDecodeResult VoxCPMRuntime::decode(VoxCPMDecodeState state,
     const auto patch_end = clock::now();
     const BackendTransferStats transfers_after_patch = backend_->transfer_stats();
 
+    const auto base_build_start = clock::now();
     VoxCPMCachedGraph& base_step = ensure_state_base_lm_step_graph(state, decode_position);
     VoxCPMBackend& base_be = lm_backend();
+    const auto base_build_end = clock::now();
     base_be.alloc_graph(base_step.graph, "runtime.base_lm.decode_step.state_cached");
+    const auto base_alloc_end = clock::now();
     if (use_persistent_state) {
         base_be.tensor_copy(state.persistent_state->residual_hidden(), base_step.input0);
     } else {
@@ -2891,13 +2905,32 @@ VoxCPMDecodeResult VoxCPMRuntime::decode(VoxCPMDecodeState state,
     if (base_step.input1 != nullptr) {
         base_be.tensor_set(base_step.input1, &decode_position_value, 0, sizeof(decode_position_value));
     }
+    const auto base_input_end = clock::now();
     VOXCPM_ASSERT(base_be.compute(base_step.graph) == GGML_STATUS_SUCCESS);
+    const auto base_compute_end = clock::now();
     std::vector<float> lm_hidden;
     if (use_persistent_state) {
         base_be.tensor_copy(base_step.output, state.persistent_state->lm_hidden());
     } else {
         lm_hidden.resize(static_cast<size_t>(base_lm_.config().hidden_size));
         base_be.tensor_get(base_step.output, lm_hidden.data(), 0, lm_hidden.size() * sizeof(float));
+    }
+    const auto base_output_end = clock::now();
+    if (log_base_lm_phases) {
+        // build = 图重建（每步 position 变化都会 rebuild）+ reserve_compute_memory；
+        // alloc = sched reset + split + galloc（arena 不够时在 ggml 内部再触发
+        // re-reserve，表现为本相耗时尖峰；KV pad 修复后仅在跨 PAD 边界出现）。
+        const auto ms = [](clock::time_point begin, clock::time_point end) {
+            return std::chrono::duration<double, std::milli>(end - begin).count();
+        };
+        std::cerr << "[base_lm_phases]"
+                  << " position=" << new_position
+                  << " build_ms=" << ms(base_build_start, base_build_end)
+                  << " alloc_ms=" << ms(base_build_end, base_alloc_end)
+                  << " input_ms=" << ms(base_alloc_end, base_input_end)
+                  << " compute_ms=" << ms(base_input_end, base_compute_end)
+                  << " output_ms=" << ms(base_compute_end, base_output_end)
+                  << "\n";
     }
     if (log_stop_logits) {
         std::array<float, 2> post_base_stop = {0.0f, 0.0f};

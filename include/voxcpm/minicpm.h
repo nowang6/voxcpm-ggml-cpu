@@ -130,7 +130,17 @@ public:
     const void* shared_store_token() const { return shared_store_.get(); }
     bool uses_shared_weights() const { return shared_store_ != nullptr; }
 
+    // Hexagon HTP mode: have FLASH_ATTN_EXT read the KV cache directly as an
+    // F16 cast of the [0, total_len) view instead of building the F32
+    // permute+concat chain (the HTP flash kernel only accepts F16 K/V).
+    // Must be set once before any graph is built and never toggled after:
+    // decode graphs are cached per position.
+    void set_flash_attn_read_cache_f16(bool v) { flash_attn_read_cache_f16_ = v; }
+
 private:
+    // Phase 0 需求一：decode 单步 KV 读长度对齐（见 kv_read_len）。
+    int kv_read_len(int total_len, int n_tokens, int max_length) const;
+
     ggml_tensor* rms_norm(ggml_context* ctx,
                           ggml_tensor* x,
                           ggml_tensor* weight) const;
@@ -188,6 +198,12 @@ private:
     std::shared_ptr<VoxCPMWeightStore> shared_store_;
 
     float residual_scale_ = 1.0f;
+    bool flash_attn_read_cache_f16_ = false;
+
+    // Phase 0 需求一：decode 单步把 KV 读长度按 kv_pad_ 对齐，使相邻 step 的
+    // 图形状恒定，sched alloc 不再每步失败触发整体 re-reserve。0 = 关闭（回
+    // 旧行为）。默认 64，可用环境变量 VOXCPM_KV_PAD 覆盖（构造时读一次）。
+    int kv_pad_ = 64;
 };
 
 }  // namespace voxcpm

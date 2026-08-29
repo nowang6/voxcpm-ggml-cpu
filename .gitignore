@@ -43,3 +43,6 @@ models
 model_conversion_and_inference_zh.md
 
 *.gguf
+
+
+voxcpm-android-hex

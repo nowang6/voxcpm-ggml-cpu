@@ -22,6 +22,10 @@ SKEL_DIR="$BUILD_DIR/ggml/src/ggml-hexagon"
 export LD_LIBRARY_PATH="$BUILD_DIR/ggml/src:$SKEL_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # ADSP_LIBRARY_PATH 必须用 ';' 分隔（不能是 ':'），指向 DSP skel 所在目录
 export ADSP_LIBRARY_PATH="$SKEL_DIR"
+# 打开 FLASH_ATTN_EXT 的 HTP kernel（host 侧支持检查读这个开关；后端注册前 set）。
+# 漏 export 的症状：图仍成立但 flash 每层回 CPU 算，GGML_HEXAGON_PROFILE=1 里
+# FLASH_ATTN_EXT 计数为 0（CPU 侧执行），RTF 明显变差。
+export GGML_HEXAGON_EXPERIMENTAL=1
 
 # 4. 运行克隆语音合成（额外参数原样透传给 voxcpm_tts）
 ./$BUILD_DIR/examples/voxcpm_tts \

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -275,6 +276,18 @@ MiniCPMModel::MiniCPMModel(const MiniCPMConfig& config)
     residual_scale_ = config_.use_mup
         ? (config_.scale_depth / std::sqrt(static_cast<float>(std::max(1, config_.n_layer))))
         : 1.0f;
+    if (const char* pad = std::getenv("VOXCPM_KV_PAD")) {
+        kv_pad_ = std::atoi(pad);
+    }
+}
+
+int MiniCPMModel::kv_read_len(int total_len, int n_tokens, int max_length) const {
+    if (kv_pad_ <= 1 || n_tokens != 1) {
+        return total_len;
+    }
+    const int padded = ((total_len + kv_pad_ - 1) / kv_pad_) * kv_pad_;
+    // max_length 截断后不得低于 total_len（最后一段 pad 不齐，图变形只发生在收尾段）
+    return std::max(total_len, std::min(padded, max_length));
 }
 
 MiniCPMModel::~MiniCPMModel() {
@@ -629,6 +642,22 @@ ggml_tensor* MiniCPMModel::apply_rope(ggml_context* ctx,
                          1.0f, 0.0f, attn_factor, 32.0f, 1.0f);
 }
 
+// Phase 0 需求一：decode pad mask——[0, total_len) 为 +0.0（加到分数上是精确
+// 加零，逐位无害），[total_len, n_kv_read) 为 kCausalMaskNeg（cast 到 F16 后
+// 即 -inf，与 create_causal_mask 对越界键位的处理一致），padded 键位 softmax
+// 贡献恰为零。
+static ggml_tensor* build_padded_decode_mask(ggml_context* ctx, int total_len, int n_kv_read) {
+    ggml_tensor* key_positions = ggml_arange(ctx, 0.0f, static_cast<float>(n_kv_read), 1.0f);
+    key_positions = ggml_reshape_2d(ctx, key_positions, n_kv_read, 1);
+    // 单元素 arange 当标量用（本 ggml 的 ggml_add1 无 float 重载，同 create_causal_mask）
+    const float bias = -static_cast<float>(total_len) + 0.5f;
+    ggml_tensor* over = ggml_add1(ctx, key_positions,
+                                  ggml_arange(ctx, bias, bias + 1.0f, 1.0f));
+    over = ggml_step(ctx, over);
+    over = ggml_scale(ctx, over, kCausalMaskNeg);
+    return ggml_cont(ctx, ggml_cast(ctx, over, GGML_TYPE_F16));
+}
+
 ggml_tensor* MiniCPMModel::create_causal_mask(ggml_context* ctx,
                                               ggml_tensor* positions,
                                               int total_len) const {
@@ -667,6 +696,12 @@ ggml_tensor* MiniCPMModel::attention_forward(ggml_context* ctx,
     const int kv_rows = config_.n_kv_heads * head_dim;
 
     VOXCPM_ASSERT(total_len <= kv_cache.max_length());
+
+    // Phase 0 需求一：decode 单步（n_tokens == 1）的 KV 读长度按 kv_pad_ 对齐，
+    // 只在跨过 PAD 边界时增长，其余 step 图形状恒定。语义量（RoPE 缩放用的
+    // total_len、写视图 n_past/n_tokens）不变；pad 区由 pad mask 的 -inf 屏蔽。
+    const int n_kv_read = kv_read_len(total_len, n_tokens, kv_cache.max_length());
+    const bool pad_read = n_kv_read > total_len;
 
     ggml_tensor* q = nullptr;
     ggml_tensor* k = nullptr;
@@ -709,21 +744,70 @@ ggml_tensor* MiniCPMModel::attention_forward(ggml_context* ctx,
     q = apply_rope(ctx, q, positions, total_len);
     k = apply_rope(ctx, k, positions, total_len);
 
+    // Hexagon HTP path: flash reads the KV cache as an F16 cast instead of
+    // the permute+concat chain (the HTP flash kernel only accepts F16 K/V).
+    const bool cache_f16 = flash_attn_read_cache_f16_ && write_kv_cache;
+
     ggml_tensor* kv_sync = nullptr;
     if (write_kv_cache) {
         ggml_tensor* k_write = ggml_cpy(ctx, k, kv_cache.get_k_batch(ctx, layer_idx, n_past, n_tokens));
         ggml_tensor* v_write = ggml_cpy(ctx, v, kv_cache.get_v_batch(ctx, layer_idx, n_past, n_tokens));
-        kv_sync = ggml_add(ctx,
-                           ggml_sum(ctx, ggml_cont(ctx, k_write)),
-                           ggml_sum(ctx, ggml_cont(ctx, v_write)));
-        kv_sync = ggml_scale(ctx, kv_sync, 0.0f);
+        if (cache_f16) {
+            // All-HTP ordering edge: binary ADD indexes the strided write
+            // views by nb and produces a contiguous tensor SUM_ROWS accepts,
+            // so the chain stays inside one HTP dispatch sequence.  The F32
+            // path's CONT/SUM chain is not supported on HTP and would pay
+            // per-layer CPU crossings.  The result is fully reduced to a
+            // SCALAR before the q-side add: the HTP binary kernel mis-indexes
+            // src1 on multi-dim broadcast ([1, n_kv_heads, n_tokens] into
+            // [head_dim, n_heads, n_tokens] - see op-test add_md_broadcast
+            // FAILs), so the add must stay on the trusted ne10==1 scalar
+            // path.  Exact +-0.0, bitwise no-op on q.
+            kv_sync = ggml_sum_rows(ctx, ggml_add(ctx, k_write, v_write));    // [1, kv_heads, T]
+            kv_sync = ggml_sum_rows(ctx, ggml_permute(ctx, kv_sync, 2, 0, 1, 3));  // [1, 1, kv_heads]
+            kv_sync = ggml_sum_rows(ctx, ggml_permute(ctx, kv_sync, 2, 0, 1, 3));  // [1, 1, 1]
+            kv_sync = ggml_scale(ctx, kv_sync, 0.0f);
+        } else {
+            kv_sync = ggml_add(ctx,
+                               ggml_sum(ctx, ggml_cont(ctx, k_write)),
+                               ggml_sum(ctx, ggml_cont(ctx, v_write)));
+            kv_sync = ggml_scale(ctx, kv_sync, 0.0f);
+        }
+    }
+    if (kv_sync && (cache_f16 || pad_read)) {
+        // Ordering edge, fatal-level invariant: ggml has no alias analysis,
+        // so without a data edge from the cache writes to the flash read the
+        // whole k_write/v_write chain is dropped from the graph as dead code
+        // and flash silently attends over the stale cache.  kv_sync is an
+        // exact +-0.0 scalar; adding it to the rope'd contiguous F32
+        // [head_dim, n_heads, n_tokens] q is a bitwise no-op, and it makes
+        // the writes live inside flash's src[0] (q) subtree - the DFS graph
+        // expansion emits them before the k_all/v_all reads in src[1]/src[2].
+        // Phase 0 需求一：pad_read 时读区 [0, n_kv_read) 同样覆盖本步写区
+        // [n_past, total_len)，与 cache_f16 共用此 ordering edge。
+        q = ggml_add(ctx, q, kv_sync);
     }
     ggml_tensor* k_cur = ggml_permute(ctx, k, 0, 2, 1, 3);
     ggml_tensor* v_cur = ggml_permute(ctx, v, 0, 2, 1, 3);
 
     ggml_tensor* k_all = k_cur;
     ggml_tensor* v_all = v_cur;
-    if (n_past > 0) {
+    if (cache_f16) {
+        // The batch cpy above has already landed k/v at [n_past, n_past +
+        // n_tokens), so the [0, n_kv_read) cache view is bit-identical to
+        // the concat result the F32 path builds (plus the masked pad tail).
+        // Cast the strided view directly; the HTP cpy kernel handles
+        // cache-like strides.
+        k_all = ggml_cast(ctx, kv_cache.get_k(ctx, layer_idx, n_kv_read), GGML_TYPE_F16);
+        v_all = ggml_cast(ctx, kv_cache.get_v(ctx, layer_idx, n_kv_read), GGML_TYPE_F16);
+    } else if (pad_read) {
+        // Phase 0 需求一：padded decode 直接读 cache [0, n_kv_read)（取代
+        // concat，还省一次 past 拷贝）。pad 区内容是建 cache 时 clear() 整体
+        // 清零的有限值（不会出现 NaN/Inf 位型），且被 pad mask 的 -inf 完全
+        // 屏蔽；真实区读到的是 cpy 落盘的同一份位型，与 concat 逐位一致。
+        k_all = kv_cache.get_k(ctx, layer_idx, n_kv_read);
+        v_all = kv_cache.get_v(ctx, layer_idx, n_kv_read);
+    } else if (n_past > 0) {
         ggml_tensor* k_past = kv_cache.get_k(ctx, layer_idx, n_past);
         ggml_tensor* v_past = kv_cache.get_v(ctx, layer_idx, n_past);
         k_all = ggml_concat(ctx, k_past, k_cur, 1);
@@ -733,12 +817,13 @@ ggml_tensor* MiniCPMModel::attention_forward(ggml_context* ctx,
     q = ggml_permute(ctx, q, 0, 2, 1, 3);
 
     VOXCPM_ASSERT(!(is_causal && attention_mask != nullptr));
+    // pad 激活时 forward_step 已把 [n_kv_read,1] 的 0/-inf mask 放进 causal_mask
     ggml_tensor* mask = is_causal ? causal_mask : attention_mask;
 
     ggml_tensor* attn = ggml_flash_attn_ext(ctx, q, k_all, v_all, mask,
                                             1.0f / std::sqrt(static_cast<float>(head_dim)),
                                             0.0f, 0.0f);
-    if (kv_sync) {
+    if (kv_sync && !cache_f16 && !pad_read) {
         attn = ggml_add1(ctx, attn, kv_sync);
     }
     attn = ggml_reshape_2d(ctx, attn, config_.n_heads * head_dim, n_tokens);
@@ -825,7 +910,11 @@ ggml_tensor* MiniCPMModel::forward(VoxCPMContext& ctx,
     }
 
     ggml_tensor* hidden = input;
-    ggml_tensor* causal_mask = is_causal ? create_causal_mask(raw, positions, n_past + n_tokens) : nullptr;
+    // mask 宽度与 attention 读长度（n_kv_read）保持一致：n_tokens>1 的 prefill
+    // kv_read_len 原样返回 total_len，行为不变
+    ggml_tensor* causal_mask = is_causal
+        ? create_causal_mask(raw, positions, kv_read_len(n_past + n_tokens, n_tokens, kv_cache.max_length()))
+        : nullptr;
     for (int i = 0; i < config_.n_layer; ++i) {
         hidden = layer_forward(raw, hidden, positions, causal_mask, attention_mask, weights_.layers[i], kv_cache, i, n_tokens, n_past, is_causal, write_kv_cache);
     }
@@ -863,8 +952,18 @@ ggml_tensor* MiniCPMModel::forward_step(VoxCPMContext& ctx,
         positions = ggml_view_1d(raw, pos_tensor_, 1, static_cast<size_t>(position) * sizeof(int32_t));
     }
 
-    // Single-token decode never attends to future positions, so the mask is redundant.
+    // Single-token decode never attends to future positions, so the mask is
+    // redundant -- unless KV pad is active: padded key slots must be masked to
+    // -inf or they would contribute exp(0) weight into the softmax (they read
+    // as K=0 after cache clear()). 真实键位拿到 +0.0，逐位无害。
     ggml_tensor* causal_mask = nullptr;
+    {
+        const int total_len = position + 1;
+        const int n_kv_read = kv_read_len(total_len, 1, kv_cache.max_length());
+        if (n_kv_read > total_len) {
+            causal_mask = build_padded_decode_mask(raw, total_len, n_kv_read);
+        }
+    }
     for (int i = 0; i < config_.n_layer; ++i) {
         hidden = layer_forward(raw, hidden, positions, causal_mask, nullptr, weights_.layers[i], kv_cache, i, 1, position, is_causal, write_kv_cache);
     }
