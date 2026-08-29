@@ -39,6 +39,7 @@ web/.artifacts/
 models
 
 *.wav
+!assets/zero_shot_prompt.wav
 model_conversion_and_inference_zh.md
 
 *.gguf
