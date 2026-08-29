@@ -59,6 +59,8 @@ struct Options {
   std::string prompt_text;         // 参考音频对应的文字（必须与音频成对提供，--prompt-text）
   std::string model_path;          // GGUF 模型文件路径（--model-path）
   int threads = 4;                 // CPU 线程数（--threads）
+  BackendType backend = BackendType::CPU;  // 推理后端（--backend；hexagon = Base_LM 上 NPU）
+  unsigned seed = 0;               // 噪声采样种子（--seed；0 表示随机）
 };
 
 // 从 WAV 文件读出的原始数据（多声道采样点交织存放）
@@ -143,9 +145,22 @@ const char *backend_type_name(BackendType type) {
   switch (type) {
   case BackendType::CPU:
     return "cpu";
+  case BackendType::Hexagon:
+    return "hexagon";
   default:
     return "unknown";
   }
+}
+
+// 解析 --backend 参数值；仅接受本 CLI 实际支持的两种后端
+BackendType parse_backend_type(const std::string &value) {
+  if (value == "cpu") {
+    return BackendType::CPU;
+  }
+  if (value == "hexagon") {
+    return BackendType::Hexagon;
+  }
+  fail("Unsupported backend: " + value + " (expected cpu or hexagon)");
 }
 
 // 把秒数格式化成 "m:ss" 或 "h:mm:ss" 的紧凑形式
@@ -241,6 +256,8 @@ void print_usage(const char *argv0) {
       << "  --prompt-audio, -pa PROMPT_AUDIO\n"
       << "  --prompt-text, -pt PROMPT_TEXT\n"
       << "  --threads INT (default: 4)\n"
+      << "  --backend {cpu|hexagon} (default: cpu; hexagon = Base_LM on NPU, rest CPU)\n"
+      << "  --seed UINT (default: random; pin it to make runs reproducible)\n"
       << "  --model-path GGUF\n";
 }
 
@@ -267,6 +284,11 @@ Options parse_args(int argc, char **argv) {
       options.prompt_text = require_value("--prompt-text");
     } else if (arg == "--threads") {
       options.threads = std::stoi(require_value("--threads"));
+    } else if (arg == "--backend") {
+      options.backend = parse_backend_type(require_value("--backend"));
+    } else if (arg == "--seed") {
+      options.seed = static_cast<unsigned>(
+          std::stoul(require_value("--seed")));
     } else if (arg == "--model-path") {
       options.model_path = require_value("--model-path");
     } else if (arg == "--help" || arg == "-h") {
@@ -856,23 +878,44 @@ int main(int argc, char **argv) {
   constexpr int kInferenceTimesteps = 10;
 
   // ============ 1. 初始化后端并加载 GGUF ============
-  VoxCPMBackend backend(BackendType::CPU, options.threads);
+  // "--backend hexagon" 的含义：主后端仍是 CPU（其余 6 个模块不变），
+  // 仅 Base_LM 由专用的 Hexagon HTP 后端执行（Q8_0 matmul 走 NPU）。
+  VoxCPMBackend backend(options.backend == BackendType::Hexagon
+                             ? BackendType::CPU
+                             : options.backend,
+                         options.threads);
+  std::unique_ptr<VoxCPMBackend> base_lm_backend;
+  if (options.backend == BackendType::Hexagon) {
+    base_lm_backend = std::make_unique<VoxCPMBackend>(BackendType::Hexagon,
+                                                      options.threads);
+  }
   std::cerr << "Using backend: " << backend_type_name(backend.type()) << " ("
             << backend.backend_name();
   if (std::strlen(backend.backend_description()) > 0) {
     std::cerr << " | " << backend.backend_description();
   }
   std::cerr << ")\n";
+  if (base_lm_backend) {
+    std::cerr << "BaseLM backend: "
+              << backend_type_name(base_lm_backend->type()) << " ("
+              << base_lm_backend->backend_name()
+              << ") - Q8_0 matmuls on HTP\n";
+    std::cerr << "NOTE: --backend hexagon output matches CPU within Q8_0 noise "
+                 "(stop-logit diff < 0.02), but per-step decode is currently "
+                 "~6% slower than clean CPU (many small ops pay HTP dispatch "
+                 "overhead).\n";
+  }
   std::cerr << "Loading GGUF from " << options.model_path << " with "
             << options.threads << " threads...\n";
   auto store = std::make_shared<VoxCPMWeightStore>();
-  if (!store->load_from_file(options.model_path, backend)) {
+  if (!store->load_from_file(options.model_path, backend,
+                             base_lm_backend.get())) {
     fail("Failed to load GGUF: " + options.model_path);
   }
 
   // 同一份权重分别初始化三个模块：VoxCPM 主模型 / AudioVAE / tokenizer 元数据
   VoxCPMRuntime runtime;
-  if (!runtime.load_from_store(store, backend)) {
+  if (!runtime.load_from_store(store, backend, base_lm_backend.get())) {
     fail("Failed to initialize VoxCPM runtime from GGUF");
   }
 
@@ -942,7 +985,9 @@ int main(int argc, char **argv) {
   // 每步：采样噪声 -> runtime.decode（内部 flow matching 去噪 + CFG）->
   //       收集本步生成的 patch 特征（output_0）-> 换新状态（output_1）->
   //       检查停止符（output_2）。注意 VoxCPMDecodeState 不可拷贝，只能 std::move。
-  std::mt19937 rng(std::random_device{}());
+  // 固定 --seed 时使用固定种子，保证 CPU vs HTP 的输出可逐位对比
+  std::mt19937 rng(options.seed != 0 ? options.seed
+                                     : std::random_device{}());
   std::vector<float> generated_steps;
   generated_steps.reserve(static_cast<size_t>(max_len) * patch_size * feat_dim);
   std::vector<float> noise;

@@ -45,6 +45,25 @@ find_package(Threads REQUIRED)
 set(GGML_DIR ${CMAKE_SOURCE_DIR}/third_party/ggml)
 set(GGML_CUDA OFF CACHE BOOL "ggml: use CUDA" FORCE)
 set(GGML_VULKAN OFF CACHE BOOL "ggml: use Vulkan" FORCE)
+
+# Hexagon HTP（NPU）后端：--backend hexagon 时仅 Base_LM 走 HTP，其余模块 CPU。
+# 需要 Qualcomm Hexagon SDK 编译 DSP 侧 skel（libggml-htp-v73.so），
+# HEXAGON_SDK_ROOT 缺省时从环境变量取（本机为 /home/niwang/qairt2.45）。
+option(VOXCPM_HEXAGON "Enable Hexagon HTP (NPU) backend support through ggml" OFF)
+if(VOXCPM_HEXAGON)
+    if(NOT DEFINED HEXAGON_SDK_ROOT AND DEFINED ENV{HEXAGON_SDK_ROOT})
+        set(HEXAGON_SDK_ROOT $ENV{HEXAGON_SDK_ROOT})
+    endif()
+    if(NOT HEXAGON_SDK_ROOT)
+        message(FATAL_ERROR "VOXCPM_HEXAGON=ON requires HEXAGON_SDK_ROOT pointing at the Qualcomm Hexagon SDK installation")
+    endif()
+    set(GGML_HEXAGON ON CACHE BOOL "ggml: enable Hexagon backend" FORCE)
+    # SDK 的 hexagon_fun.cmake 在宿主配置期对空的 PREBUILT_LIB_DIR 做 string(FIND)
+    # 会因参数塌缩报错；skel 子构建各自经 CMAKE_ARGS 传入真实值，宿主侧仅需非空。
+    if(NOT PREBUILT_LIB_DIR)
+        set(PREBUILT_LIB_DIR "toolv19_v73" CACHE STRING "hexagon: host-side placeholder, overridden per-skel")
+    endif()
+endif()
 # gcc's -mcpu=native resolves to "generic" on Kryo cores (QCS8550), silently
 # disabling dotprod/fp16 (~50% slower decode). Pin the arch explicitly by
 # default; override with -DGGML_NATIVE=ON or -DGGML_CPU_ARM_ARCH=...

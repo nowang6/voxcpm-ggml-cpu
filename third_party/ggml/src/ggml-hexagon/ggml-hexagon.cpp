@@ -2917,8 +2917,42 @@ static bool ggml_hexagon_supported_cpy(const struct ggml_hexagon_session * sess,
     return true;
 }
 
+// Debug aid: comma-separated ggml op names that this device refuses outright
+// (the scheduler then routes them to another backend). Example:
+//   GGML_HEXAGON_DISABLE_OPS=ROPE,CPY
+static bool ggml_hexagon_op_disabled(const struct ggml_tensor * op) {
+    static const std::string disabled = [] {
+        const char * s = getenv("GGML_HEXAGON_DISABLE_OPS");
+        return s ? std::string(s) : std::string();
+    }();
+    if (disabled.empty()) {
+        return false;
+    }
+
+    const char * name = ggml_op_name(op->op);
+    const size_t name_len = strlen(name);
+    size_t pos = 0;
+    while (pos <= disabled.size()) {
+        size_t end = disabled.find(',', pos);
+        if (end == std::string::npos) {
+            end = disabled.size();
+        }
+        const size_t len = end - pos;
+        if (len == name_len && memcmp(disabled.data() + pos, name, len) == 0) {
+            return true;
+        }
+        pos = end + 1;
+    }
+    return false;
+}
+
 static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     auto sess = static_cast<ggml_hexagon_session *>(dev->context);
+
+    if (ggml_hexagon_op_disabled(op)) {
+        ggml_hexagon_dump_op_supp(sess->name, op, false);
+        return false;
+    }
 
     // all srcs & dsts must be mapped to the same session
     if (!ggml_hexagon_supported_buffers(sess, op)) {
