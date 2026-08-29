@@ -3,11 +3,40 @@
 #include "voxcpm/backend.h"
 
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <vector>
 
 namespace voxcpm {
 
 namespace {
+
+// BaseLM carries the empty weight prefix: blk.{i}.* and output_norm.weight.
+// Every other module has its own prefix (residual_lm.*, locenc.*, locdit.*,
+// fsq.*, audio_vae.*, token_embd.weight), so it never matches here.
+bool is_base_lm_offload_tensor(const char* name) {
+    return strcmp(name, "output_norm.weight") == 0 || strncmp(name, "blk.", 4) == 0;
+}
+
+// Mirrors ggml_hexagon_supported_mul_mat's constraints for quantized src0 so a
+// mis-shaped model fails loudly at load time instead of silently falling back
+// (or aborting inside the scheduler) at compute time.
+bool check_offload_tensor_layout(const ggml_tensor* t, std::string& why_not) {
+    if (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0 || t->type == GGML_TYPE_MXFP4) {
+        if (t->ne[0] % 32 != 0) {
+            why_not = "ne[0] not a multiple of 32";
+            return false;
+        }
+        if (t->ne[1] > 16 * 1024) {
+            why_not = "ne[1] exceeds the 16384-row limit";
+            return false;
+        }
+    } else if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) {
+        why_not = "unsupported weight type";
+        return false;
+    }
+    return true;
+}
 
 bool load_tensor_data(FILE* file,
                       gguf_context* gguf_ctx,
@@ -49,6 +78,10 @@ VoxCPMWeightStore::~VoxCPMWeightStore() {
         ggml_backend_buffer_free(buffer_);
         buffer_ = nullptr;
     }
+    if (offload_buffer_) {
+        ggml_backend_buffer_free(offload_buffer_);
+        offload_buffer_ = nullptr;
+    }
     if (gguf_ctx_) {
         gguf_free(gguf_ctx_);
         gguf_ctx_ = nullptr;
@@ -60,6 +93,11 @@ VoxCPMWeightStore::~VoxCPMWeightStore() {
 }
 
 bool VoxCPMWeightStore::load_from_file(const std::string& gguf_path, VoxCPMBackend& backend) {
+    return load_from_file(gguf_path, backend, nullptr);
+}
+
+bool VoxCPMWeightStore::load_from_file(const std::string& gguf_path, VoxCPMBackend& backend,
+                                       VoxCPMBackend* offload_backend) {
     if (owns_storage()) {
         return path_ == gguf_path;
     }
@@ -81,10 +119,105 @@ bool VoxCPMWeightStore::load_from_file(const std::string& gguf_path, VoxCPMBacke
         return false;
     }
 
-    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ggml_ctx_ptr, backend.raw_backend());
-    if (!buffer) {
+    const auto cleanup_early = [&](ggml_backend_buffer_t offload_buffer) {
+        if (offload_buffer) {
+            ggml_backend_buffer_free(offload_buffer);
+        }
         gguf_free(gguf_ctx);
         ggml_free(ggml_ctx_ptr);
+    };
+
+    // Phase 1: bind BaseLM tensors into the offload backend's extra (repack)
+    // buffer type. ggml_backend_alloc_ctx_tensors later skips everything that
+    // already carries a buffer, so the remaining tensors stay on `backend`.
+    // VOXCPM_DISABLE_BASELM_OFFLOAD=1 keeps every weight on the primary backend
+    // (control experiment: scheduler plumbing without any HTP-resident weights).
+    ggml_backend_buffer_t offload_buffer = nullptr;
+    const char* disable_offload = std::getenv("VOXCPM_DISABLE_BASELM_OFFLOAD");
+    if (offload_backend != nullptr && !(disable_offload && disable_offload[0] != '\0')) {
+        ggml_backend_buffer_type_t offload_buft = offload_backend->extra_buffer_type();
+        if (!offload_buft) {
+            std::fprintf(stderr,
+                         "[weight-store] offload backend '%s' exposes no extra buffer type "
+                         "(device repack buffers unavailable)\n",
+                         offload_backend->backend_name());
+            cleanup_early(nullptr);
+            return false;
+        }
+
+        const size_t alignment = ggml_backend_buft_get_alignment(offload_buft);
+        const size_t max_size = ggml_backend_buft_get_max_size(offload_buft);
+
+        const int n_tensors = gguf_get_n_tensors(gguf_ctx);
+        size_t offload_bytes = 0;
+        int n_offload = 0;
+        for (int i = 0; i < n_tensors; ++i) {
+            const char* name = gguf_get_tensor_name(gguf_ctx, i);
+            if (!is_base_lm_offload_tensor(name)) {
+                continue;
+            }
+            ggml_tensor* tensor = ggml_get_tensor(ggml_ctx_ptr, name);
+            std::string why_not;
+            if (!tensor || !check_offload_tensor_layout(tensor, why_not)) {
+                std::fprintf(stderr,
+                             "[weight-store] offload tensor '%s' rejected: %s\n",
+                             name,
+                             tensor ? why_not.c_str() : "not found in context");
+                cleanup_early(nullptr);
+                return false;
+            }
+            offload_bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(offload_buft, tensor), alignment);
+            ++n_offload;
+        }
+
+        if (n_offload > 0) {
+            if (max_size > 0 && offload_bytes > max_size) {
+                std::fprintf(stderr,
+                             "[weight-store] offload weights need %zu bytes but the device buffer "
+                             "type is capped at %zu\n",
+                             offload_bytes,
+                             max_size);
+                cleanup_early(nullptr);
+                return false;
+            }
+
+            offload_buffer = ggml_backend_buft_alloc_buffer(offload_buft, offload_bytes);
+            if (!offload_buffer) {
+                std::fprintf(stderr,
+                             "[weight-store] failed to allocate %zu-byte offload buffer '%s'\n",
+                             offload_bytes,
+                             ggml_backend_buft_name(offload_buft));
+                cleanup_early(nullptr);
+                return false;
+            }
+
+            uint8_t* cursor = static_cast<uint8_t*>(ggml_backend_buffer_get_base(offload_buffer));
+            for (int i = 0; i < n_tensors; ++i) {
+                const char* name = gguf_get_tensor_name(gguf_ctx, i);
+                if (!is_base_lm_offload_tensor(name)) {
+                    continue;
+                }
+                ggml_tensor* tensor = ggml_get_tensor(ggml_ctx_ptr, name);
+                if (ggml_backend_tensor_alloc(offload_buffer, tensor, cursor) != GGML_STATUS_SUCCESS) {
+                    cleanup_early(offload_buffer);
+                    return false;
+                }
+                cursor += GGML_PAD(ggml_backend_buft_get_alloc_size(offload_buft, tensor), alignment);
+            }
+            ggml_backend_buffer_set_usage(offload_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        }
+
+        std::fprintf(stderr,
+                     "[weight-store] offloaded %d BaseLM tensors (%.1f MiB) to %s\n",
+                     n_offload,
+                     static_cast<double>(offload_bytes) / (1024.0 * 1024.0),
+                     offload_buffer ? ggml_backend_buffer_name(offload_buffer) : "(none)");
+    }
+
+    // Phase 2: everything else on the primary backend.
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ggml_ctx_ptr, backend.raw_backend());
+    if (!buffer) {
+        cleanup_early(offload_buffer);
         return false;
     }
     ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -92,8 +225,7 @@ bool VoxCPMWeightStore::load_from_file(const std::string& gguf_path, VoxCPMBacke
     FILE* file = fopen(gguf_path.c_str(), "rb");
     if (!file) {
         ggml_backend_buffer_free(buffer);
-        gguf_free(gguf_ctx);
-        ggml_free(ggml_ctx_ptr);
+        cleanup_early(offload_buffer);
         return false;
     }
 
@@ -102,25 +234,27 @@ bool VoxCPMWeightStore::load_from_file(const std::string& gguf_path, VoxCPMBacke
     for (int i = 0; i < n_tensors && ok; ++i) {
         const char* name = gguf_get_tensor_name(gguf_ctx, i);
         ggml_tensor* tensor = ggml_get_tensor(ggml_ctx_ptr, name);
-        if (!tensor) {
+        if (!tensor || !tensor->buffer) {
             ok = false;
             break;
         }
-        ok = load_tensor_data(file, gguf_ctx, i, tensor, buffer);
+        // Route by the tensor's own buffer: repack buffers are not host-visible,
+        // so this goes through tensor_set and triggers the Q8_0 repack on DSP.
+        ok = load_tensor_data(file, gguf_ctx, i, tensor, tensor->buffer);
     }
 
     fclose(file);
 
     if (!ok) {
         ggml_backend_buffer_free(buffer);
-        gguf_free(gguf_ctx);
-        ggml_free(ggml_ctx_ptr);
+        cleanup_early(offload_buffer);
         return false;
     }
 
     gguf_ctx_ = gguf_ctx;
     ggml_ctx_ = ggml_ctx_ptr;
     buffer_ = buffer;
+    offload_buffer_ = offload_buffer;
     path_ = gguf_path;
     return true;
 }
@@ -250,7 +384,11 @@ bool VoxCPMWeightStore::get_string_array(const char* key, std::vector<std::strin
 }
 
 size_t VoxCPMWeightStore::buffer_size() const {
-    return buffer_ ? ggml_backend_buffer_get_size(buffer_) : 0;
+    size_t total = buffer_ ? ggml_backend_buffer_get_size(buffer_) : 0;
+    if (offload_buffer_) {
+        total += ggml_backend_buffer_get_size(offload_buffer_);
+    }
+    return total;
 }
 
 int VoxCPMWeightStore::tensor_count() const {

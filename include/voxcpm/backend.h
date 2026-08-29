@@ -26,6 +26,7 @@ enum class BackendType {
     CUDA,
     Metal,
     Vulkan,
+    Hexagon,  // Qualcomm Hexagon HTP (NPU); BaseLM offload, CPU fallback for the rest
     Auto,  // Auto-detect best available
 };
 
@@ -237,6 +238,15 @@ public:
     ggml_backend_buffer_type_t buffer_type() const;
 
     /**
+     * @brief Get the first extra buffer type of the primary device (e.g. the
+     *        Hexagon *-REPACK buffer type), or nullptr when none is exposed.
+     *
+     * Used by the weight store to place quantized weights into a device
+     * preferred layout buffer (Q8_0 is repacked transparently on set_tensor).
+     */
+    ggml_backend_buffer_type_t extra_buffer_type() const;
+
+    /**
      * @brief Get current compute arena size in bytes
      */
     size_t compute_buffer_size() const;
@@ -285,6 +295,7 @@ private:
     ggml_backend_sched_t sched_ = nullptr;
     size_t sched_graph_size_ = 0;
     bool is_gpu_ = false;
+    bool force_scheduler_ = false;  // Hexagon: graphs mix supported/unsupported ops, always route via sched
     bool allocator_logging_enabled_ = false;
     bool scheduler_logging_enabled_ = false;
     std::string backend_name_;
