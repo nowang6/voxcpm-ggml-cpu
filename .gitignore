@@ -40,6 +40,7 @@ models
 
 *.wav
 !assets/zero_shot_prompt.wav
+!models/voxcpm-0.5b-q8_0.tensorlist.txt
 model_conversion_and_inference_zh.md
 
 *.gguf
