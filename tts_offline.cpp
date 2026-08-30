@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -59,6 +60,8 @@ struct Options {
   std::string prompt_text;         // 参考音频对应的文字（必须与音频成对提供，--prompt-text）
   std::string model_path;          // GGUF 模型文件路径（--model-path）
   int threads = 4;                 // CPU 线程数（--threads）
+  uint32_t seed = 0;               // flow matching 初始噪声的随机种子（--seed）
+  bool seed_specified = false;     // 是否显式指定了种子（未指定则每次随机）
 };
 
 // 从 WAV 文件读出的原始数据（多声道采样点交织存放）
@@ -241,6 +244,7 @@ void print_usage(const char *argv0) {
       << "  --prompt-audio, -pa PROMPT_AUDIO\n"
       << "  --prompt-text, -pt PROMPT_TEXT\n"
       << "  --threads INT (default: 4)\n"
+      << "  --seed UINT32 (default: random)\n"
       << "  --model-path GGUF\n";
 }
 
@@ -267,6 +271,9 @@ Options parse_args(int argc, char **argv) {
       options.prompt_text = require_value("--prompt-text");
     } else if (arg == "--threads") {
       options.threads = std::stoi(require_value("--threads"));
+    } else if (arg == "--seed") {
+      options.seed = std::stoul(require_value("--seed"));
+      options.seed_specified = true;
     } else if (arg == "--model-path") {
       options.model_path = require_value("--model-path");
     } else if (arg == "--help" || arg == "-h") {
@@ -944,7 +951,9 @@ int main(int argc, char **argv) {
   // 每步：采样噪声 -> runtime.decode（内部 flow matching 去噪 + CFG）->
   //       收集本步生成的 patch 特征（output_0）-> 换新状态（output_1）->
   //       检查停止符（output_2）。注意 VoxCPMDecodeState 不可拷贝，只能 std::move。
-  std::mt19937 rng(std::random_device{}());
+  // 初始噪声的随机源：显式 --seed 用于复现，否则每次随机。
+  std::mt19937 rng(options.seed_specified ? options.seed
+                                          : static_cast<uint32_t>(std::random_device{}()));
   std::vector<float> generated_steps;
   generated_steps.reserve(static_cast<size_t>(max_len) * patch_size * feat_dim);
   std::vector<float> noise;
@@ -968,6 +977,20 @@ int main(int argc, char **argv) {
   }
   decode_progress.finish(static_cast<int>(
       generated_steps.size() / static_cast<size_t>(patch_size * feat_dim)));
+
+  // 调试:设置 VOXCPM_DUMP_LATENTS=<路径> 时,把 flow matching 生成的
+  // 原始 latent(逐 patch 拼接)导出为裸 float 文件,用于跨产物 A/B 对比。
+  if (const char* dump_path = std::getenv("VOXCPM_DUMP_LATENTS")) {
+    FILE* dump_file = fopen(dump_path, "wb");
+    if (dump_file) {
+      fwrite(generated_steps.data(), sizeof(float), generated_steps.size(), dump_file);
+      fclose(dump_file);
+      std::cerr << "Latents dumped to " << dump_path << " ("
+                << generated_steps.size() << " floats)\n";
+    } else {
+      std::cerr << "Warning: cannot open " << dump_path << " for latent dump\n";
+    }
+  }
 
   // 生成了多少"帧"（一帧 = patch_size * feat_dim 个 float）
   const int generated_frames = static_cast<int>(
